@@ -350,6 +350,170 @@ Verify that the TCP route to the TCP echo app is working.
    hello
    ```
 
+## Configure TLS Termination with TCPRoute {#tls-termination}
+
+You can configure TLS termination on a TCP listener, which allows the gateway to decrypt TLS traffic before forwarding it to backend services over plain TCP. This is useful when you want the gateway to handle TLS encryption/decryption, while backend services communicate using unencrypted TCP.
+
+### Before you begin
+
+In addition to the prerequisites in the main guide, you need:
+- A TLS certificate and private key for the hostname you want to secure
+
+### Create a TLS Secret
+
+Create a Kubernetes secret that contains your TLS certificate and private key. The following example creates a self-signed certificate for `example.com`.
+
+```shell
+# Generate a self-signed certificate (for testing only)
+openssl req -x509 -nodes -days 3650 -newkey rsa:2048 \
+  -keyout tls.key -out tls.crt \
+  -subj "/C=US/ST=California/L=San Francisco/O=Example Inc./CN=example.com" \
+  -addext "subjectAltName=DNS:example.com,DNS:www.example.com"
+
+# Create the Kubernetes secret
+kubectl create secret tls tls-secret \
+  --cert=tls.crt \
+  --key=tls.key \
+  -n {{< reuse "docs/snippets/namespace.md" >}}
+```
+
+{{< callout type="info" >}}
+For production use, you should use certificates from a trusted Certificate Authority (CA) instead of self-signed certificates.
+{{< /callout >}}
+
+### Set up the Gateway with TLS listener
+
+Create a Gateway with a TLS listener that terminates TLS connections. {{< reuse "docs/snippets/agw-gatewayclass-choice.md" >}}
+
+```yaml
+kubectl apply -f- <<EOF
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: tls-tcp-gateway
+  namespace: {{< reuse "docs/snippets/namespace.md" >}}
+  labels:
+    app: tls-tcp-echo
+spec:
+  gatewayClassName: {{< reuse "docs/snippets/gatewayclass.md" >}}
+  listeners:
+  - name: tls-listener
+    protocol: TLS
+    port: 8443
+    hostname: example.com
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - kind: Secret
+        name: tls-secret
+    allowedRoutes:
+      kinds:
+      - kind: TCPRoute
+EOF
+```
+
+{{< reuse "docs/snippets/review-table.md" >}}
+
+|Setting|Description|
+|--|--|
+|`spec.gatewayClassName`|The name of the Kubernetes GatewayClass that you want to use to configure the Gateway. When you set up {{< reuse "docs/snippets/kgateway.md" >}}, a default GatewayClass is set up for you. {{< reuse "docs/snippets/agw-gatewayclass-choice.md" >}}|
+|`spec.listeners[].protocol`|Set to `TLS` to accept TLS connections on this listener.|
+|`spec.listeners[].port`|The port number for the TLS listener. In this example, TLS traffic is accepted on port 8443.|
+|`spec.listeners[].hostname`|The hostname for Server Name Indication (SNI). Only TLS connections with this hostname will be accepted.|
+|`spec.listeners[].tls.mode`|Set to `Terminate` to decrypt TLS traffic at the gateway. The gateway forwards unencrypted TCP traffic to backend services.|
+|`spec.listeners[].tls.certificateRefs`|Reference to the Kubernetes secret containing the TLS certificate and private key.|
+|`spec.listeners[].allowedRoutes`|Configure the listener to accept TCPRoute resources.|
+
+### Create a TCPRoute
+
+Create a TCPRoute that attaches to the TLS listener and routes traffic to your backend service.
+
+```yaml
+kubectl apply -f- <<EOF
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TCPRoute
+metadata:
+  name: tls-tcp-route
+  namespace: {{< reuse "docs/snippets/namespace.md" >}}
+  labels:
+    app: tls-tcp-echo
+spec:
+  parentRefs:
+  - name: tls-tcp-gateway
+    namespace: {{< reuse "docs/snippets/namespace.md" >}}
+    sectionName: tls-listener
+  rules:
+  - backendRefs:
+    - name: tcp-echo
+      namespace: default
+      port: 1025
+EOF
+```
+
+{{< reuse "docs/snippets/review-table.md" >}}
+
+|Setting|Description|
+|--|--|
+|`spec.parentRefs[].name`|The name of the Gateway resource.|
+|`spec.parentRefs[].sectionName`|The name of the specific listener on the Gateway. This must match the listener name configured in the Gateway (e.g., `tls-listener`).|
+|`spec.rules[].backendRefs`|The backend services to route traffic to after TLS termination. The gateway forwards unencrypted TCP traffic to these backends.|
+
+### Verify TLS termination
+
+Verify that TLS termination is working correctly.
+
+1. Get the external address of the gateway and save it in an environment variable.
+   
+   {{< tabs items="Cloud Provider LoadBalancer,Port-forward for local testing" tabTotal="2" >}}
+   {{% tab tabName="Cloud Provider LoadBalancer" %}}
+   ```sh
+   export INGRESS_GW_ADDRESS=$(kubectl get svc -n {{< reuse "docs/snippets/namespace.md" >}} tls-tcp-gateway -o jsonpath="{.status.loadBalancer.ingress[0]['hostname','ip']}")
+   echo $INGRESS_GW_ADDRESS   
+   ```
+   {{% /tab %}}
+   {{% tab tabName="Port-forward for local testing" %}}
+   ```sh
+   kubectl port-forward deployment/tls-tcp-gateway -n {{< reuse "docs/snippets/namespace.md" >}} 8443:8443
+   ```
+   {{% /tab %}}
+   {{< /tabs >}}
+
+2. Send a TLS request to the gateway. You can use `openssl s_client` to test TLS connectivity.
+
+   {{< tabs items="Cloud Provider LoadBalancer,Port-forward for local testing" tabTotal="2" >}}
+   {{% tab tabName="Cloud Provider LoadBalancer" %}}
+   ```sh
+   openssl s_client -connect $INGRESS_GW_ADDRESS:8443 -servername example.com
+   ```
+   {{% /tab %}}
+   {{% tab tabName="Port-forward for local testing" %}}
+   ```sh
+   openssl s_client -connect localhost:8443 -servername example.com
+   ```
+   {{% /tab %}}
+   {{< /tabs >}}
+
+   The output shows the TLS handshake details and certificate information. After the handshake completes, you can type any string to send data through the TLS connection.
+
+3. Enter any string to verify that the TCP echo service responds.
+
+   ```console
+   hello
+   ```
+
+   Example output:
+
+   ```console
+   hello
+   hello
+   ```
+
+4. Type `CTRL+C` to exit the `openssl s_client` session.
+
+{{< callout type="info" >}}
+**Note about self-signed certificates:** When using self-signed certificates for testing, you may see warnings about certificate verification. This is expected. For production use, always use certificates from a trusted CA.
+{{< /callout >}}
+
 ## Cleanup
 
 {{< reuse "docs/snippets/cleanup.md" >}}
