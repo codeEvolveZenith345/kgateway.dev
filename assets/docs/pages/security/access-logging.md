@@ -133,15 +133,12 @@ You can set up access logs to write to a standard (stdout/stderr) stream. The fo
      "user_agent": "curl/7.77.0"
    }
    ```
-<!-- TODO
-
-Need to figure out how to mount a volume for file-based
 
 ## Access logs to a file {#access-log-file-filesink}
 
-You can set up access logs to write to a file. The following example writes access logs to a text file in a volume that is mounted to the selected `http` gateway.
+You can set up access logs to write to a file. This requires a writable volume on the gateway proxy. Use a GatewayParameters resource to add an `extraVolumes` entry to the pod and an `extraVolumeMounts` entry to the Envoy container, then point the access log `path` to a file inside that mount.
 
-1. Create a GatewayParameters resource to set up a special `access-logs` volume for your gateway proxy.
+1. Create a GatewayParameters resource to add an `access-logs` volume for your gateway proxy.
 
    ```yaml
    kubectl apply -f- <<EOF
@@ -153,13 +150,13 @@ You can set up access logs to write to a file. The following example writes acce
    spec:
      kube:
        envoyContainer:
-         volumeMounts:
-           - mountPath: /dev/
-             name: access-logs
-       podTemplate:
-         volumes:
+         extraVolumeMounts:
            - name: access-logs
-             emptyDir: {}  # Creates a writable volume for the logs
+             mountPath: /var/log/access
+       podTemplate:
+         extraVolumes:
+           - name: access-logs
+             emptyDir: {}
    EOF
    ```
 
@@ -178,7 +175,7 @@ You can set up access logs to write to a file. The following example writes acce
        parametersRef:
          name: gateway-config-access-logs
          group: gateway.kgateway.dev
-         kind: GatewayParameters        
+         kind: GatewayParameters
      listeners:
      - protocol: HTTP
        port: 8080
@@ -189,8 +186,8 @@ You can set up access logs to write to a file. The following example writes acce
    EOF
    ```
 
-3. Create an HTTPListenerPolicy resource to define your access logging rules. The following example writes access logs in string format to the `/dev/default-access-logs.txt` file in the volume of the gateway proxy. 
-   
+3. Create an HTTPListenerPolicy resource to define your access logging rules. The following example writes access logs in string format to a file inside the mounted volume.
+
    ```yaml
    kubectl apply -f- <<EOF
    apiVersion: gateway.kgateway.dev/v1alpha1
@@ -205,66 +202,33 @@ You can set up access logs to write to a file. The following example writes acce
        name: http
      accessLog:
      - fileSink:
-         path: /dev/default-access-logs.txt
+         path: /var/log/access/access.log
          stringFormat: ""
    EOF
    ```
 
    | Setting | Description |
    | ------- | ----------- |
-   | `targetRefs`| Select the Gateway to enable access logging for. The example selects the `http` gateway that you created from the sample app guide. |
-   | `accessLog` | Configure the details for access logging. You can use multiple `fileSink` configurations for multiple outputs. The example sets up a `fileSink` for string access logs to a text file. You can also send the access logs to a `grpcService` instead of `fileSink`. |
-   | `path` | The path in the gateway proxy to write access logs to, such as `/dev/default-access-logs.txt`. Because this value is a file, make sure that the gateway you select mounts a volume with this path. |
-   | `jsonFormat` | The structured JSON format to write logs in. For more information about the JSON format dictionaries and command operators you can use, see the [Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#format-dictionaries). To format as a string, use the `stringFormat` setting instead. If you omit or leave this setting blank, the [Envoy default format string](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#default-format-string) is used. |
-   | `stringFormat` | The string format to write logs in. For more information about the string format and command operators you can use, see the [Envoy docs](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#config-access-log-format-strings). To format as JSON, use the `jsonFormat` setting instead. If you omit or leave this setting blank, the [Envoy default format string](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#default-format-string) is used. |
+   | `targetRefs` | Select the Gateway to enable access logging for. |
+   | `accessLog` | You can use multiple `fileSink` entries for multiple outputs, or use `grpcService` instead of `fileSink`. |
+   | `path` | Must be a path inside a volume mounted on the gateway proxy (e.g. inside the mount from step 1). |
+   | `stringFormat` | Leave empty for the [Envoy default format string](https://www.envoyproxy.io/docs/envoy/latest/configuration/observability/access_log/usage#default-format-string), or use `jsonFormat` for structured output. |
 
-4. Send a request to the httpbin app on the `www.example.com` domain. Verify that your request succeeds and that you get back a 200 HTTP response code.  
-   
-   {{< tabs tabTotal="2" items="Cloud Provider LoadBalancer,Port-forward for local testing" >}}
-   {{% tab tabName="Cloud Provider LoadBalancer" %}}
-   ```sh
-   curl -i http://$INGRESS_GW_ADDRESS:8080/status/200 -H "host: www.example.com:8080"
-   ```
-   {{% /tab %}}
-   {{% tab tabName="Port-forward for local testing" %}}
-   ```sh
-   curl -i localhost:8080/status/200 -H "host: www.example.com:8080"
-   ```
-   {{% /tab %}}
-   {{< /tabs >}}
-   
-   Example output: 
-   ```
-   HTTP/1.1 200 OK
-   access-control-allow-credentials: true
-   access-control-allow-origin: *
-   date: Fri, 07 Jun 2024 21:10:03 GMT
-   x-envoy-upstream-service-time: 2
-   server: envoy
-   transfer-encoding: chunked
-   ```
-   
-5. Check the access log file in the gateway pod and verify that you see a string entry for each request that you sent to the httpbin app. 
-   
-   ```sh
-   kubectl -n {{< reuse "docs/snippets/namespace.md" >}} exec -it deploy/http -- cat /dev/default-access-logs.txt
-   ```
-   
-   Example output: 
-   ```txt
-   
-   ```
--->
-<!-- TODO updated for gRPC service
+4. Send a request and then check the log file inside the pod:
 
+   ```sh
+   kubectl -n {{< reuse "docs/snippets/namespace.md" >}} exec deploy/http -- cat /var/log/access/access.log
+   ```
+
+   Envoy does not rotate log files. For long-lived file logging, use a sidecar or log collector, or prefer stdout/gRPC for production.
 ## Set up access logging to a gRPC service {#access-log-grpc}
 
-You send access logs to a gRPC service. This way, you can collect logs from several gateways in a central location that is integrated with an existing log collecting service that you might already use, such as OpenTelemetry. This option performs better than writing to stdout for scalable, high traffic scenarios.
+You can send access logs to a gRPC service (for example an OpenTelemetry collector or a custom Envoy access log service). This scales better than stdout for high traffic.
 
-1. Create or get the details of the gRPC service. The following example creates a simple `log-test` service in the {{< reuse "docs/snippets/namespace.md" >}} namespace that listens on port 50051.
+**Prerequisites:** A backend that implements the Envoy HTTP gRPC access log service (ALS). This repository does not include a sample gRPC access log server. You can use an [OpenTelemetry collector](https://opentelemetry.io/docs/collector/) with the OTLP gRPC receiver, or implement a service that conforms to the [Envoy access log service proto](https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/access_loggers/grpc/v3/als.proto).
 
-2. Create an HTTPListenerPolicy resource to define your access logging rules. The following example writes access logs to gRPC service that you created in the previous step. It logs requests that use the `x-my-cool-test-filter` header when the value is `test`. For more Envoy filters, see the [Envoy access log docs](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/accesslog/v3/accesslog.proto).  
-   
+1. Create an HTTPListenerPolicy that sends access logs to your gRPC backend. Replace `log-service` and `50051` with your service name and port.
+
    ```yaml
    kubectl apply -f- <<EOF
    apiVersion: gateway.kgateway.dev/v1alpha1
@@ -279,100 +243,32 @@ You send access logs to a gRPC service. This way, you can collect logs from seve
        name: http
      accessLog:
      - grpcService:
-         logName: "test-accesslog-service"
+         logName: "gateway-access-logs"
          backendRef:
-           name: log-test
+           name: log-service
            port: 50051
-       filter:
-           headerFilter:
-               header:
-                 value: "test"
-                 name: "x-my-cool-test-filter"
-                 type: "Exact"
    EOF
    ```
 
-3. Send a request to the httpbin app on the `www.example.com` domain. Verify that your request succeeds and that you get back a 200 HTTP response code.  
-   
-   {{< tabs tabTotal="2" items="Cloud Provider LoadBalancer,Port-forward for local testing" >}}
-   {{% tab tabName="Cloud Provider LoadBalancer" %}}
-   ```sh
-   curl -i http://$INGRESS_GW_ADDRESS:8080/status/200 -H "host: www.example.com:8080" -H "x-my-cool-test-filter:test"
-   ```
-   {{% /tab %}}
-   {{% tab tabName="Port-forward for local testing" %}}
-   ```sh
-   curl -i localhost:8080/status/200 -H "host: www.example.com:8080" -H "x-my-cool-test-filter:test"
-   ```
-   {{% /tab %}}
-   {{< /tabs >}}
-   
-   Example output: 
-   ```
-   HTTP/1.1 200 OK
-   access-control-allow-credentials: true
-   access-control-allow-origin: *
-   date: Fri, 07 Jun 2024 21:10:03 GMT
-   x-envoy-upstream-service-time: 2
-   server: envoy
-   transfer-encoding: chunked
-   ```
+   If the gRPC service is in another namespace, create a [ReferenceGrant](https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io/v1.ReferenceGrant) so the policy can reference it.
 
-4. Send another request, this time with the header that you configured in the HTTPListenerPolicy. Verify that your request succeeds and that you get back a 200 HTTP response code.  
-   
-   {{< tabs tabTotal="2" items="Cloud Provider LoadBalancer,Port-forward for local testing" >}}
-   {{% tab tabName="Cloud Provider LoadBalancer" %}}
-   ```sh
-   curl -i http://$INGRESS_GW_ADDRESS:8080/status/200 -H "host: www.example.com:8080" -H "x-my-cool-test-filter:test"
-   ```
-   {{% /tab %}}
-   {{% tab tabName="Port-forward for local testing" %}}
-   ```sh
-   curl -i localhost:8080/status/200 -H "host: www.example.com:8080" -H "x-my-cool-test-filter:test"
-   ```
-   {{% /tab %}}
-   {{< /tabs >}}
-   
-   Example output: 
-   ```
-   HTTP/1.1 200 OK
-   access-control-allow-credentials: true
-   access-control-allow-origin: *
-   date: Fri, 07 Jun 2024 21:10:03 GMT
-   x-envoy-upstream-service-time: 2
-   server: envoy
-   transfer-encoding: chunked
-   ```
+2. Send traffic through the gateway and confirm that logs appear at your gRPC backend.
 
-5. Get the logs of the gRPC service and verify that you see an entry for the matching requests that you sent to the httpbin app. 
-   
-   ```sh
-   kubectl -n {{< reuse "docs/snippets/namespace.md" >}} logs deployments/log-test | tail -1 | jq --sort-keys
-   ```
-   
-   Example output: 
-   ```
-   {
-     "authority": "www.example.com:8080",
-     "bytes_received": 0,
-     "bytes_sent": 0,
-     "method": "GET",
-     "path": "/status/200",
-     "protocol": "HTTP/1.1",
-     "req_x_forwarded_for": null,
-     "request_id": "a6758866-0f26-4c95-95d9-4032c365c498",
-     "resp_backend_service_time": "0",
-     "response_code": 200,
-     "response_flags": "-",
-     "start_time": "2024-08-19T20:57:57.511Z",
-     "total_duration": 1,
-     "backendCluster": "kube-svc:httpbin-httpbin-8000_httpbin",
-     "backendHost": "10.36.0.14:8080",
-     "user_agent": "curl/7.77.0"
-   }
-   ```
+You can also use the `openTelemetry` access log type to send logs to an OTel collector; see the [API reference]({{< link-hextra path="/reference/api/#opentelemetryaccesslogservice" >}}) and [observability docs]({{< link-hextra path="/observability/otel-stack/" >}}).
 
--->
+## Filtering access logs
+
+You can limit which requests are logged by adding a `filter` to an access log entry. Supported filter types include `statusCodeFilter`, `durationFilter`, and `headerFilter`. Filters are combined with `orFilter` or `andFilter`. See the [Envoy access log proto](https://www.envoyproxy.io/docs/envoy/v1.33.0/api-v3/config/accesslog/v3/accesslog.proto) and the [API reference]({{< link-hextra path="/reference/api/#accesslogfilter" >}}) for the exact structure.
+
+## Multiple access log outputs
+
+You can define up to 16 access log entries per listener. For example, you can write to both stdout and a gRPC service by listing two entries under `accessLog`: one `fileSink` with `path: /dev/stdout` and one `grpcService`.
+
+## Troubleshooting
+
+- **No logs:** Check that the policy `targetRefs` match your Gateway (name and namespace), and that traffic is reaching that gateway.
+- **gRPC:** Ensure the `backendRef` service exists and the port is correct. For cross-namespace references, add a ReferenceGrant. Check backend logs for connection or protocol errors.
+- **File:** Ensure the log `path` is inside a volume mounted on the gateway proxy (via GatewayParameters `extraVolumeMounts` / `extraVolumes`), and that the path is writable.
 
 ## Cleanup
 
